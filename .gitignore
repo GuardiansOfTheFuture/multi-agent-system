@@ -58,3 +58,15 @@ backend/data/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+## Python 后端 (backend-py)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+## 运行时崩溃转储
+erl_crash.dump

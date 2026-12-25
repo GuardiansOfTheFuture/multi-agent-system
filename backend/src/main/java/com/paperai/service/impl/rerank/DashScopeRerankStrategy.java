@@ -24,6 +24,10 @@ public class DashScopeRerankStrategy implements RerankStrategy {
 
     @Override
     public List<Document> rerank(String query, List<Document> candidates, int topK) {
+        if (resolveApiKey().isEmpty()) {
+            log.warn("[ReRank] 未配置环境变量 DASHSCOPE_API_KEY，跳过重排序");
+            return candidates.stream().limit(topK).toList();
+        }
         try {
             String url = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank";
             Map<String, Object> body = new LinkedHashMap<>();
@@ -62,7 +66,8 @@ public class DashScopeRerankStrategy implements RerankStrategy {
     }
 
     private String resolveApiKey() {
+        // 只从环境变量读取，禁止把密钥硬编码进源码
         String key = System.getenv("DASHSCOPE_API_KEY");
-        return key != null ? key : "sk-f4ab3e4883774139a7ab2e8f54c4f115";
+        return key != null ? key.trim() : "";
     }
 }
