@@ -1,6 +1,6 @@
 # 预设流程的断点续写
 
-Java 后端按论文保存最近一次预设任务。任务失败、主动暂停或超过 30 分钟没有写入检查点时，用户可以发起续写。续写按保存的请求恢复，重新开始则替换这篇论文的恢复入口。自定义画布、同步写作和独立 Python 后端沿用原逻辑。
+Java 后端按论文保存最近一次预设任务。任务失败、主动暂停或超过 30 分钟没有写入检查点时，用户可以发起续写。续写按保存的请求恢复，重新开始则替换这篇论文的恢复入口。断点恢复只覆盖 Java 异步预设流程。自定义画布、同步写作和独立 Python 后端不支持这一恢复接口。
 
 ## 安装与验证
 
@@ -10,10 +10,12 @@ Java 后端按论文保存最近一次预设任务。任务失败、主动暂停
 mysql -u root -p paper_ai < backend/sql/002_write_run.sql
 python backend/checks/check.py
 # 配有 Maven 的环境中额外运行编排器模拟中断测试
-mvn -f backend/pom.xml -Dtest=TrackedWritingTest test
+mvn -f backend/pom.xml -Dtest=TrackedWritingTest,ChatRequestTest test
 ```
 
-第一项离线测试使用 JDK 21 和 Python 3，覆盖五步执行轨迹的 6 个恢复位置、错误前缀、文稿版本变化和尝试状态。条件更新在 SQLite 上回放，不验证 MySQL 的锁行为。Maven 测试使用 Mockito 模拟模型和数据层。
+离线测试使用 JDK 21 和 Python 3，覆盖五步执行轨迹的 6 个恢复位置、检查点缺失或重复、文稿版本变化、执行状态和审稿分歧。条件更新在 SQLite 上回放。Maven 测试用 Mockito 模拟模型与存储，另用模拟 HTTP 请求检查传输失败时拦截器的行为。
+
+[GitHub Actions](../.github/workflows/ci.yml) 还会初始化独立的 MySQL 8.0，运行 [WriteRunsMySqlTest](../backend/src/test/java/com/paperai/service/WriteRunsMySqlTest.java)。测试用两个数据库事务同时领取同一条消息，检查暂停、恢复、迟到写入、超时接管及文稿版本变化。检查点 SQL 和行锁在 MySQL 中执行，文稿服务使用模拟对象。测试不需要真实模型或消息队列。
 
 ## 从页面演示
 
@@ -22,6 +24,18 @@ mvn -f backend/pom.xml -Dtest=TrackedWritingTest test
 3. 选择“从检查点继续”。已保存的背景由上下文恢复逻辑重放，未完成的章节重新生成。
 4. 打开最终稿，确认包含各章节。对照任务记录检查成功的背景步骤只有一次。需要在线模型额度时再做此演示。
 
+## 审稿分歧如何处理
+
+调研结果、本轮文稿和审稿意见分别保存在步骤记录中。启用审稿迭代后，审稿人会收到文稿和最多 4000 字的调研摘要。流程按最后一次审稿输出中的“严重问题”一节判断下一步。
+
+| 观察到的结果 | 后续动作 |
+|---|---|
+| 明确写明无严重问题 | 结束迭代，进入润色和终审 |
+| 给出具体问题，且还有剩余轮次 | 把问题、调研摘要与全文交给写作者修订，复审修订稿 |
+| 达到轮次上限仍有问题，或缺少明确结论 | 保存为 `REVIEWED` 版本，进度接口返回 `REVIEW_REQUIRED`，页面显示待复核 |
+
+写作者自述“已解决”、润色稿和导师的综合评分都不能清除审稿人的异议。完成的步骤会随保存操作归入本次产生的论文版本，详情页可查看对应审稿意见。这里的规则只识别审稿输出中的明确信号，文献真伪及冲突事实仍需核实。
+
 ## 接口与状态
 
 沿用现有身份认证，所有入口先验证论文归属。
@@ -29,7 +43,7 @@ mvn -f backend/pom.xml -Dtest=TrackedWritingTest test
 | 动作 | 接口 | 说明 |
 |---|---|---|
 | 新写作 | `POST /api/paper/write/{id}` | 传原有写作参数，创建新运行 ID |
-| 查看进度 | `GET /api/paper/write/{id}/checkpoint` | 返回 state、completedSteps、resumable |
+| 查看进度 | `GET /api/paper/write/{id}/checkpoint` | 返回 state、completedSteps、resumable、attemptId |
 | 暂停 | `POST /api/paper/write/{id}/stop` | 预设流程停止接受旧尝试的检查点 |
 | 恢复 | `POST /api/paper/write/{id}/resume` | 无需请求体，沿用原运行 ID，生成新尝试 ID |
 | 步骤通知 | `GET /api/paper/write/{id}/stream` | SSE 发送重放步骤与实时生成进度 |

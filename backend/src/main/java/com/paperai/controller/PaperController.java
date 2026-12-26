@@ -161,18 +161,21 @@ public class PaperController {
     // ===== 版本管理 =====
 
     @GetMapping("/{id}/versions")
-    public ApiResultVO<List<com.paperai.model.entity.PaperVersion>> versions(@PathVariable Long id) {
+    public ApiResultVO<List<com.paperai.model.entity.PaperVersion>> versions(@PathVariable Long id, Authentication auth) {
+        paperService.checkOwner(id, userId(auth));
         return ApiResultVO.success(paperService.getVersions(id));
     }
 
     @GetMapping("/{id}/versions/{versionNo}")
     public ApiResultVO<com.paperai.model.entity.PaperVersion> versionDetail(
-            @PathVariable Long id, @PathVariable Integer versionNo) {
+            @PathVariable Long id, @PathVariable Integer versionNo, Authentication auth) {
+        paperService.checkOwner(id, userId(auth));
         return ApiResultVO.success(paperService.getVersion(id, versionNo));
     }
 
     @GetMapping("/{id}/versions/latest")
-    public ApiResultVO<com.paperai.model.entity.PaperVersion> latestVersion(@PathVariable Long id) {
+    public ApiResultVO<com.paperai.model.entity.PaperVersion> latestVersion(@PathVariable Long id, Authentication auth) {
+        paperService.checkOwner(id, userId(auth));
         return ApiResultVO.success(paperService.getLatestVersion(id));
     }
 

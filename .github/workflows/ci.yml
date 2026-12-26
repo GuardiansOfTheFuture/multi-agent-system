@@ -40,6 +40,17 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 12
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci_ephemeral
+          MYSQL_ROOT_HOST: '%'
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=5s --health-timeout=4s --health-retries=20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,5 +62,13 @@ jobs:
           cache: maven
       - name: 离线重放与条件更新
         run: python3 backend/checks/check.py
-      - name: 模拟写作流程（不连接模型服务）
-        run: mvn -B -ntp -f backend/pom.xml -Dtest=TrackedWritingTest,ChatRequestTest test
+      - name: 测试并发领取、回放及旧任务隔离（不连接模型服务）
+        env:
+          MYSQL_PWD: ci_ephemeral
+          MYSQL_TCP_PORT: ${{ job.services.mysql.ports[3306] }}
+          TEST_MYSQL_JDBC_URL: jdbc:mysql://127.0.0.1:${{ job.services.mysql.ports[3306] }}/paper_ai?serverTimezone=UTC&allowPublicKeyRetrieval=true&useSSL=false
+          TEST_MYSQL_USER: root
+          TEST_MYSQL_PASSWORD: ci_ephemeral
+        run: |
+          mysql -h 127.0.0.1 -P "$MYSQL_TCP_PORT" -u root < backend/sql/init.sql
+          mvn -B -ntp -f backend/pom.xml -Dtest=TrackedWritingTest,ChatRequestTest,WriteRunsMySqlTest test

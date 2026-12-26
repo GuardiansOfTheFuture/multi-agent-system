@@ -20,7 +20,7 @@ import java.util.UUID;
 public class WriteRuns {
     public record Ticket(long paperId, String runId, String attemptId, int version,
                          PaperWritingRequestDTO request) {}
-    public record Progress(String state, int completedSteps, boolean resumable) {}
+    public record Progress(String state, int completedSteps, boolean resumable, String attemptId) {}
     private record Row(String runId, String attempt, int version, String request,
                        String state, boolean stale) {}
     private final JdbcTemplate jdbc;
@@ -81,12 +81,12 @@ public class WriteRuns {
 
     public Progress progress(long id) {
         Row row = read(id, false);
-        if (row == null) return new Progress("NONE", 0, false);
+        if (row == null) return new Progress("NONE", 0, false, null);
         int count = jdbc.queryForObject("""
                 SELECT COUNT(*) FROM task WHERE paper_id=? AND input_data=? AND status='COMPLETED'
                 """, Integer.class, id, marker(row.runId()));
         return new Progress(row.state(), count,
-                StepReplay.resumable(row.state(), row.stale(), version(id, false), row.version()));
+                StepReplay.resumable(row.state(), row.stale(), version(id, false), row.version()), row.attempt());
     }
 
     private PaperWritingRequestDTO decode(Row row) {
@@ -125,9 +125,12 @@ public class WriteRuns {
     }
 
     public void requireActive(Ticket t) {
-        if (jdbc.queryForObject("""
-                SELECT COUNT(*) FROM paper_write_run WHERE paper_id=? AND attempt_id=? AND state='RUNNING'
-                """, Integer.class, t.paperId(), t.attemptId()) != 1) throw new Superseded();
+        var versions = jdbc.queryForList("""
+                SELECT p.current_version FROM paper p JOIN paper_write_run w ON p.id=w.paper_id
+                 WHERE w.paper_id=? AND w.attempt_id=? AND w.state='RUNNING'
+                """, Integer.class, t.paperId(), t.attemptId());
+        if (versions.isEmpty()) throw new Superseded();
+        if (versions.getFirst() != t.version()) throw new BusinessException(409, "论文版本已变化");
     }
 
     private static String marker(String run) { return "preset-v1:" + run; }
@@ -143,9 +146,11 @@ public class WriteRuns {
     }
 
     private void check(Ticket t) {
+        int current = version(t.paperId(), true);
         Row row = read(t.paperId(), true);
         if (row == null || !row.attempt().equals(t.attemptId()) || !row.state().equals("RUNNING"))
             throw new Superseded();
+        if (current != t.version()) throw new BusinessException(409, "论文版本已变化");
     }
 
     @Transactional
@@ -161,12 +166,17 @@ public class WriteRuns {
     }
 
     @Transactional
-    public void finish(Ticket t, String draft) {
-        if (version(t.paperId(), true) != t.version()) throw new BusinessException(409, "论文版本已变化");
+    public void finish(Ticket t, String draft, boolean pendingReview) {
         check(t);
-        papers.saveVersion(t.paperId(), "FINAL", "论文终稿", draft, "AGENT", null);
+        var saved = papers.saveVersion(t.paperId(), pendingReview ? "REVIEWED" : "FINAL",
+                pendingReview ? "审稿意见待复核" : "论文终稿", draft, "AGENT", null);
+        // Only the completed steps of this run belong to the newly created version.
+        jdbc.update("""
+                UPDATE task SET version_no=? WHERE paper_id=? AND input_data=? AND status='COMPLETED'
+                """, saved.getVersionNo(), t.paperId(), marker(t.runId()));
         papers.updateStatus(t.paperId(), "COMPLETED");
-        jdbc.update("UPDATE paper_write_run SET state='COMPLETED' WHERE paper_id=?", t.paperId());
+        jdbc.update("UPDATE paper_write_run SET state=? WHERE paper_id=?",
+                pendingReview ? "REVIEW_REQUIRED" : "COMPLETED", t.paperId());
     }
 
     @Transactional

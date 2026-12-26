@@ -157,7 +157,7 @@
                 </a-col>
               </a-row>
               <div style="color: #999; font-size: 11px; margin-top: 2px">
-                AI 将自动对生成的论文进行多轮审稿和修改，轮次越多质量越高但耗时越长
+                标准流程在发现严重问题时修订并复审，达到轮次上限仍有问题的版本会标为待复核。
               </div>
             </a-form-item>
 
@@ -249,6 +249,14 @@
               </span>
             </template>
 
+            <a-alert
+              v-if="phase === 'done' && checkpoint?.state === 'REVIEW_REQUIRED'"
+              type="warning" show-icon
+              message="文稿已保存，审稿意见待复核"
+              description="本轮仍有严重问题，或审稿结果缺少明确结论。请查看论文详情中的审稿意见。"
+            />
+            <a-button v-if="phase === 'done'" type="link" @click="viewDetail">查看文稿与审稿意见</a-button>
+
             <!-- ====== 分步进度指示器 ====== -->
             <div class="progress-section">
               <div class="progress-status-text" v-if="phase === 'writing'">
@@ -289,11 +297,11 @@
             </div>
 
             <!-- 等待第一个步骤或处于连接中 -->
-            <div v-if="!(currentResult?.steps?.length) && !streamingText && sseConnected" class="waiting-hint">
+            <div v-if="phase === 'writing' && !(currentResult?.steps?.length) && !streamingText && sseConnected" class="waiting-hint">
               <loading-outlined spin style="font-size: 20px; margin-bottom: 8px; display: block" />
               <span>正在等待写作引擎返回第一步...</span>
             </div>
-            <div v-if="!(currentResult?.steps?.length) && !streamingText && !sseConnected" class="waiting-hint">
+            <div v-if="phase === 'writing' && !(currentResult?.steps?.length) && !streamingText && !sseConnected" class="waiting-hint">
               <loading-outlined spin style="font-size: 20px; margin-bottom: 8px; display: block" />
               <span>正在连接服务器...</span>
             </div>
@@ -396,6 +404,7 @@ async function onPaperSelect(paperId) {
   if (!paperId) { resetTaskForm(); return }
   try {
     const res = await getPaperDetail(paperId)
+    if (paperId !== selectedPaperId.value) return
     const paper = res?.data
     if (paper) {
       form.topic = paper.title || ''
@@ -403,6 +412,13 @@ async function onPaperSelect(paperId) {
       form.keywords = paper.keywords || ''
       if (paper.flowId) selectedFlowId.value = paper.flowId
       await refreshCheckpoint(paperId)
+      if (checkpoint.value?.paperId === paperId && !checkpoint.value.resumable
+          && ['QUEUED', 'RUNNING'].includes(checkpoint.value.state)) {
+        currentPaperId.value = paperId
+        attemptId.value = checkpoint.value.attemptId
+        currentResult.value = { steps: [] }
+        phase.value = 'writing'
+      }
     }
   } catch (_) {}
 }
@@ -422,19 +438,26 @@ const errorMsg = ref('')
 const currentResult = ref(null)     // { steps: [...] }
 const currentPaperId = ref(null)
 const checkpoint = ref(null)
+const attemptId = ref(null)
+let checkpointRequest = 0
 
 async function refreshCheckpoint(pid) {
   if (!pid) return
+  const request = ++checkpointRequest
   try {
     const { data } = await getWriteCheckpoint(pid)
+    if (request !== checkpointRequest) return
     if (pid !== (currentPaperId.value || selectedPaperId.value)) return
     checkpoint.value = { ...data, paperId: pid }
-    if (currentPaperId.value === pid && data.state === 'COMPLETED') {
+    if (currentPaperId.value === pid) attemptId.value = data.attemptId
+    if (currentPaperId.value === pid && ['COMPLETED', 'REVIEW_REQUIRED'].includes(data.state)) {
+      streamingText.value = ''
       localStorage.setItem('paperai_done', 'true')
       phase.value = 'done'
-    } else if (currentPaperId.value === pid && data.resumable && phase.value === 'writing') {
+    } else if (currentPaperId.value === pid && phase.value === 'writing'
+        && (data.resumable || ['PAUSED', 'FAILED'].includes(data.state))) {
       phase.value = 'error'
-      errorMsg.value = '可从最后一个已完成的步骤继续'
+      errorMsg.value = data.resumable ? '可从最后一个已完成的步骤继续' : '论文版本已变化，请返回后重新开始'
     }
   } catch (_) { /* Older backends have no checkpoint API. */ }
 }
@@ -445,6 +468,7 @@ const streamingStepName = ref('')
 // SSE 连接状态（由 hook 暴露）
 const { connected: sseConnected, reconnect } = usePaperStepSSE(currentPaperId, {
   onStep: (step) => {
+    if (phase.value !== 'writing') return
     if (!currentResult.value) {
       currentResult.value = { steps: [] }
     }
@@ -468,17 +492,21 @@ const { connected: sseConnected, reconnect } = usePaperStepSSE(currentPaperId, {
   },
   // 新增：流式 token 回调
   onStream: (data) => {
+    if (phase.value !== 'writing' || (data.attemptId && data.attemptId !== attemptId.value)) return
+    if (data.delta !== undefined) {
+      if (data.delta === '' || streamingStepName.value !== data.agentName) streamingText.value = ''
+      streamingText.value += data.delta
+    } else {
+      streamingText.value = data.fullText
+    }
     streamingStepName.value = data.agentName
-    streamingText.value = data.fullText
   },
   onComplete: () => {
     if (phase.value !== 'writing') return
     phase.value = 'done'
-    message.success('论文写作完成！')
-    // 3 秒后自动重置页面
-    setTimeout(() => {
-      if (phase.value === 'done') resetToIdle()
-    }, 3000)
+    streamingText.value = ''
+    localStorage.setItem('paperai_done', 'true')
+    refreshCheckpoint(currentPaperId.value)
   },
   onError: (err) => {
     if (phase.value !== 'writing') return
@@ -536,9 +564,6 @@ watch(
   () => { if (phase.value === 'writing') paramModified.value = true },
   { deep: true }
 )
-
-// 缓存最近一次请求参数，用于重试
-const lastRequest = ref(null)
 
 function getSections() {
   return form.sections.filter(s => s.trim())
@@ -635,6 +660,7 @@ onMounted(async () => {
     currentResult.value = { steps: savedSteps ? JSON.parse(savedSteps) : [] }
     if (paper.status === 'COMPLETED') {
       phase.value = 'done'
+      await refreshCheckpoint(pid)
       return
     }
     phase.value = ['PAUSED', 'FAILED'].includes(paper.status) ? 'error' : 'writing'
@@ -667,7 +693,8 @@ async function handleWrite() {
     kgId: form.kgId
   }
   checkpoint.value = null
-  lastRequest.value = reqData
+  ++checkpointRequest
+  attemptId.value = null
 
   phase.value = 'creating'
   currentResult.value = { steps: [] }
@@ -692,7 +719,8 @@ async function handleWrite() {
     phase.value = 'writing'
 
     // 4. 异步启动写作
-    await startWriting(paperId, reqData)
+    const { data } = await startWriting(paperId, reqData)
+    if (currentPaperId.value === paperId) attemptId.value = data.taskId
   } catch (e) {
     await refreshCheckpoint(currentPaperId.value)
     phase.value = 'error'
@@ -727,13 +755,17 @@ async function handleResume() {
   streamingStepName.value = ''
   errorMsg.value = ''
   checkpoint.value = null
+  ++checkpointRequest
+  attemptId.value = null
   localStorage.setItem('paperai_paperId', pid)
   localStorage.setItem('paperai_done', 'false')
   localStorage.removeItem('paperai_steps')
   phase.value = 'writing'
   if (same) reconnect()
   try {
-    await resumeWriting(pid)
+    const { data } = await resumeWriting(pid)
+    if (currentPaperId.value !== pid) return
+    attemptId.value = data.taskId
     await refreshCheckpoint(pid)
   } catch (e) {
     errorMsg.value = e.message || '恢复请求失败'
@@ -743,6 +775,10 @@ async function handleResume() {
 }
 
 function resetToIdle() {
+  ++checkpointRequest
+  attemptId.value = null
+  streamingText.value = ''
+  streamingStepName.value = ''
   checkpoint.value = null
   selectedPaperId.value = null
   phase.value = 'idle'
