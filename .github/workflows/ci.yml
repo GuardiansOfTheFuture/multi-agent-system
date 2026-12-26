@@ -33,3 +33,23 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run build
+
+  recovery:
+    name: 预设写作（断点回放与模拟中断）
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: 离线重放与条件更新
+        run: python3 backend/checks/check.py
+      - name: 模拟写作流程（不连接模型服务）
+        run: mvn -B -ntp -f backend/pom.xml -Dtest=TrackedWritingTest test
