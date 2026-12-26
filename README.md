@@ -4,6 +4,12 @@
 
 ---
 
+## 断点续写
+
+Java 预设写作流程支持暂停、失败后续写和已完成步骤回放。RabbitMQ 调度写作任务，MySQL 持久化步骤结果，Vue 通过 SSE 展示进度。原始写作参数、论文版本和每次执行的标识用于隔离不同尝试。
+
+[数据库升级、恢复接口与演示步骤](docs/RECOVERY.md) · [离线回放测试](backend/checks/RecoveryChecks.java)
+
 ## 功能总览
 
 | 模块 | 说明 |
@@ -27,6 +33,7 @@
 | 后端 | Spring Boot 3.4 + Java 21 + MyBatis-Plus |
 | AI | Spring AI Alibaba DashScope（通义千问 / DeepSeek） |
 | 数据库 | MySQL 8.0 + Redis（Redisson） |
+| 任务队列 | RabbitMQ，手动确认及死信处理 |
 | 前端 | Vue 3 + Vite + Ant Design Vue 4 + Pinia |
 | 流程画布 | Vue Flow + dagre |
 | 图表 | Mermaid + ECharts + KaTeX + D3 |
@@ -125,7 +132,8 @@ paper-ai/
 |------|------|
 | `paper` | 论文元数据 |
 | `paper_version` | 论文版本内容 |
-| `task` | Agent 执行记录 |
+| `task` | Agent 执行记录及已完成的步骤结果 |
+| `paper_write_run` | 预设写作的原始参数、执行尝试及恢复状态 |
 | `user` | 用户表 |
 | `flow_definition` | 自定义流程 + 模板 |
 | `knowledge_graph` | 知识图谱数据 |
@@ -140,14 +148,14 @@ paper-ai/
 
 ```bash
 # 1. 初始化数据库
-mysql -u root -p paper_ai < backend/sql/init.sql
+mysql -u root -p < backend/sql/init.sql
 
-# 2. 配置 application-local.yml
+# 2. 配置 application-local.yml，启动 MySQL、Redis 和 RabbitMQ
 
 # 3. 后端 :8081
-cd backend && mvn spring-boot:run
+(cd backend && mvn spring-boot:run)
 
-# 4. 前端 :5173
+# 4. 另开终端，从仓库根目录启动前端 :5173
 cd frontend && npm install && npm run dev
 ```
 

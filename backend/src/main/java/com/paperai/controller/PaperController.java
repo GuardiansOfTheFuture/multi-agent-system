@@ -12,6 +12,7 @@ import com.paperai.model.vo.PaperWritingVO;
 import com.paperai.model.vo.ResearchResultVO;
 import com.paperai.event.StepEventPublisher;
 import com.paperai.service.AgentTaskService;
+import com.paperai.service.recovery.WriteRuns;
 import com.paperai.cache.LlmCacheService;
 import com.paperai.converter.ExportConverter;
 import com.paperai.mq.TaskPublisher;
@@ -51,6 +52,7 @@ public class PaperController {
     @Resource private com.paperai.service.ReferenceService referenceService;
     @Resource private ExportConverter exportConverter;
     @Resource private TaskPublisher taskPublisher;
+    @Resource private WriteRuns writeRuns;
     @org.springframework.beans.factory.annotation.Autowired(required = false) private org.springframework.data.redis.core.StringRedisTemplate redisTemplate;
 
     // ===== 全流程写作 =====
@@ -74,8 +76,34 @@ public class PaperController {
             @RequestBody PaperWritingRequestDTO request,
             Authentication auth) {
         paperService.checkOwner(paperId, userId(auth));
-        paperService.updateStatus(paperId, "WRITING");
-        String taskId = taskPublisher.publishPaperWrite(paperId, userId(auth), request);
+        WriteRuns.Ticket ticket = writeRuns.start(paperId, request);
+        return enqueue(paperId, userId(auth), request, ticket);
+    }
+
+    @GetMapping("/write/{paperId}/checkpoint")
+    public ApiResultVO<WriteRuns.Progress> checkpoint(@PathVariable Long paperId, Authentication auth) {
+        paperService.checkOwner(paperId, userId(auth));
+        return ApiResultVO.success(writeRuns.progress(paperId));
+    }
+
+    @PostMapping("/write/{paperId}/resume")
+    public ApiResultVO<Map<String, Object>> resume(@PathVariable Long paperId, Authentication auth) {
+        paperService.checkOwner(paperId, userId(auth));
+        WriteRuns.Ticket ticket = writeRuns.resume(paperId);
+        return enqueue(paperId, userId(auth), ticket.request(), ticket);
+    }
+
+    private ApiResultVO<Map<String, Object>> enqueue(Long paperId, Long owner, PaperWritingRequestDTO request,
+                                                     WriteRuns.Ticket ticket) {
+        String taskId;
+        try {
+            taskId = taskPublisher.publishPaperWrite(paperId, owner, request,
+                    ticket == null ? null : ticket.attemptId());
+        } catch (RuntimeException e) {
+            if (ticket != null) writeRuns.fail(paperId, ticket.attemptId());
+            else paperService.updateStatus(paperId, "FAILED");
+            throw e;
+        }
         Map<String, Object> result = new HashMap<>();
         result.put("paperId", paperId);
         result.put("taskId", taskId);
@@ -95,6 +123,10 @@ public class PaperController {
             @PathVariable Long paperId,
             Authentication auth) {
         paperService.checkOwner(paperId, userId(auth));
+        if (writeRuns.pause(paperId)) {
+            stepEventPublisher.publishError(paperId, "任务已暂停，已完成步骤可恢复");
+            return ApiResultVO.success("已暂停", Map.of("paperId", paperId, "status", "PAUSED"));
+        }
         orchestratorService.stopTask(paperId);
         return ApiResultVO.success("已发送停止请求", Map.of("paperId", paperId, "status", "STOPPED"));
     }

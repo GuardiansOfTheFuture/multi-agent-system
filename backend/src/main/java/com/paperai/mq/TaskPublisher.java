@@ -18,12 +18,17 @@ public class TaskPublisher {
     private RabbitTemplate rabbitTemplate;
 
     public String publishPaperWrite(Long paperId, Long userId, PaperWritingRequestDTO request) {
+        return publishPaperWrite(paperId, userId, request, null);
+    }
+
+    public String publishPaperWrite(Long paperId, Long userId, PaperWritingRequestDTO request, String attemptId) {
         TaskMessage msg = new TaskMessage();
-        msg.setTaskId(UUID.randomUUID().toString());
+        msg.setTaskId(attemptId == null ? UUID.randomUUID().toString() : attemptId);
         msg.setPaperId(paperId);
         msg.setUserId(userId);
         msg.setTaskType("WRITE");
-        msg.setPayload(Map.of(
+        if (attemptId == null) {
+            msg.setPayload(Map.of(
                 "topic", request.getTopic(),
                 "description", request.getDescription() != null ? request.getDescription() : "",
                 "keywords", request.getKeywords() != null ? request.getKeywords() : "",
@@ -32,7 +37,11 @@ public class TaskPublisher {
                 "maxReviewRounds", request.getMaxReviewRounds() != null ? request.getMaxReviewRounds() : 3,
                 "sections", request.getSections() != null ? request.getSections() : List.of(),
                 "requirements", request.getRequirements() != null ? request.getRequirements() : ""
-        ));
+            ));
+        } else {
+            // The durable request lives in MySQL. Only publish its attempt identifier.
+            msg.setPayload(Map.of("presetCheckpoint", true));
+        }
         msg.setRetryCount(0);
         msg.setCreatedAt(LocalDateTime.now());
 

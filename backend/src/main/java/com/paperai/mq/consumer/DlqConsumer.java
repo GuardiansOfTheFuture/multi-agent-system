@@ -18,6 +18,7 @@ import java.io.IOException;
 @Component
 public class DlqConsumer {
 
+    @Resource private com.paperai.service.recovery.WriteRuns writeRuns;
     @Resource private PaperService paperService;
     @Resource private StepEventPublisher stepEventPublisher;
 
@@ -29,8 +30,14 @@ public class DlqConsumer {
 
         if ("WRITE".equals(message.getTaskType()) && message.getPaperId() != null) {
             try {
-                paperService.updateStatus(message.getPaperId(), Constants.PAPER_STATUS_FAILED);
-                stepEventPublisher.publishError(message.getPaperId(), "写作任务处理失败，已重试多次");
+                if (message.getPayload() != null && Boolean.TRUE.equals(message.getPayload().get("presetCheckpoint"))) {
+                    if (writeRuns.fail(message.getPaperId(), message.getTaskId())) {
+                        stepEventPublisher.publishError(message.getPaperId(), "写作消息已进入死信队列，可手动恢复");
+                    }
+                } else {
+                    paperService.updateStatus(message.getPaperId(), Constants.PAPER_STATUS_FAILED);
+                    stepEventPublisher.publishError(message.getPaperId(), "写作任务处理失败");
+                }
             } catch (Exception e) {
                 log.error("[DLQ] 更新论文状态失败: paperId={}", message.getPaperId(), e);
             }

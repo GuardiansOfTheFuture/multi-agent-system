@@ -92,6 +92,8 @@ export function getProfile() { return request.get('/user/me') }
 // ===== 论文 =====
 export function createPaper(data) { return request.post('/paper/create', data) }
 export function startWriting(paperId, data) { return request.post(`/paper/write/${paperId}`, data) }
+export function getWriteCheckpoint(id) { return request.get(`/paper/write/${id}/checkpoint`) }
+export function resumeWriting(id) { return request.post(`/paper/write/${id}/resume`) }
 export function stopWriting(paperId) { return request.post(`/paper/write/${paperId}/stop`) }
 export function writePaper(data) { return request.post('/paper/write', data) }
 export function doResearch(data) { return request.post('/paper/research', data) }

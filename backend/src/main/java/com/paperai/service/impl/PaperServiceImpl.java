@@ -113,10 +113,14 @@ public class PaperServiceImpl implements PaperService {
     @Override
     @CacheEvict(value = "papers", key = "#id")
     public void updateStatus(Long id, String status) {
-        Paper paper = self.getPaperById(id);
-        paper.setStatus(status);
-        paperMapper.updateById(paper);
-        evictUserListCache(paper.getUserId());
+        // A cached entity may still contain the version number from before saveVersion.
+        Paper current = paperMapper.selectById(id);
+        if (current == null) throw new BusinessException(ResultCode.NOT_FOUND, "论文不存在");
+        Paper patch = new Paper();
+        patch.setId(id);
+        patch.setStatus(status);
+        paperMapper.updateById(patch);
+        evictUserListCache(current.getUserId());
     }
 
     @Override

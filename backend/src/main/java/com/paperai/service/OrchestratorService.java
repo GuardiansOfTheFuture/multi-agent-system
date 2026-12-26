@@ -17,5 +17,7 @@ public interface OrchestratorService {
 
     void executeAsync(Long paperId, PaperWritingRequestDTO req);
 
+    void executeTracked(com.paperai.service.recovery.WriteRuns.Ticket ticket);
+
     void stopTask(Long paperId);
 }

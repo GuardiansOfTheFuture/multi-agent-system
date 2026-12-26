@@ -8,7 +8,6 @@ import com.paperai.service.AgentTaskService;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.cache.annotation.CacheEvict;
-import org.springframework.cache.annotation.Cacheable;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
@@ -41,7 +40,7 @@ public class AgentTaskServiceImpl implements AgentTaskService {
         Task task = taskMapper.selectById(taskId);
         if (task != null) {
             task.setStatus(status.getCode());
-            if (status == TaskStatus.COMPLETED || status == TaskStatus.FAILED) {
+            if (status == TaskStatus.COMPLETED || status == TaskStatus.FAILED || status == TaskStatus.SKIPPED) {
                 task.setCompletedAt(LocalDateTime.now());
             }
             taskMapper.updateById(task);
@@ -61,7 +60,7 @@ public class AgentTaskServiceImpl implements AgentTaskService {
     }
 
     @Override
-    @Cacheable(value = "agentTasks", key = "'paper:' + #paperId")
+    // The reader must see updates made by the transactional checkpoint writer.
     public List<Task> getTasksByPaperId(Long paperId) {
         return taskMapper.selectList(
                 new LambdaQueryWrapper<Task>()
