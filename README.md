@@ -12,6 +12,12 @@ Java 预设写作流程支持暂停、失败后续写和已完成步骤回放。
 
 [数据库升级、恢复接口与演示步骤](docs/RECOVERY.md) · [离线回放测试](backend/checks/RecoveryChecks.java)
 
+## 运行成本与并发控制
+
+可配置按账号共享的 Redis 写作额度。Spring AI 对同步与流式调用记录 Token 用量和耗时，配置模型单价后可估算费用。自动化测试覆盖 MySQL 并发领取、RabbitMQ 死信与恢复、Redis 并发限流。
+
+[启用限流、用量统计与真实模型联调](docs/RECOVERY.md#调用量与写作限流) · [自动化测试](.github/workflows/ci.yml)
+
 ## 功能总览
 
 | 模块 | 说明 |

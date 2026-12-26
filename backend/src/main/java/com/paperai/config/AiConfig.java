@@ -48,6 +48,9 @@ public class AiConfig {
                "contextWindow", 65536, "description", "深度推理模型")
     );
 
+    @Value("${paperai.stream-usage:false}")
+    private boolean streamUsage;
+
     private static String defaultModel = "mimo-v2.5-pro";
 
     public static String getDefaultModel() {
@@ -98,6 +101,7 @@ public class AiConfig {
         return OpenAiChatModel.builder()
                 .openAiApi(openAiApi)
                 .defaultOptions(OpenAiChatOptions.builder()
+                        .streamUsage(streamUsage)
                         .model(defaultModel)
                         .temperature(0.7)
                         .build())
@@ -127,6 +131,7 @@ public class AiConfig {
         ChatModel chatModel = OpenAiChatModel.builder()
                 .openAiApi(api)
                 .defaultOptions(OpenAiChatOptions.builder()
+                        .streamUsage(streamUsage)
                         .model(model)
                         .temperature(temperature)
                         .build())

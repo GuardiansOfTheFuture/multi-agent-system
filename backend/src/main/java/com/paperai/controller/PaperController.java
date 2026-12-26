@@ -12,6 +12,7 @@ import com.paperai.model.vo.PaperWritingVO;
 import com.paperai.model.vo.ResearchResultVO;
 import com.paperai.event.StepEventPublisher;
 import com.paperai.service.AgentTaskService;
+import com.paperai.service.WritingQuota;
 import com.paperai.service.recovery.WriteRuns;
 import com.paperai.cache.LlmCacheService;
 import com.paperai.converter.ExportConverter;
@@ -53,6 +54,7 @@ public class PaperController {
     @Resource private ExportConverter exportConverter;
     @Resource private TaskPublisher taskPublisher;
     @Resource private WriteRuns writeRuns;
+    @Resource private WritingQuota writingQuota;
     @org.springframework.beans.factory.annotation.Autowired(required = false) private org.springframework.data.redis.core.StringRedisTemplate redisTemplate;
 
     // ===== 全流程写作 =====
@@ -76,6 +78,7 @@ public class PaperController {
             @RequestBody PaperWritingRequestDTO request,
             Authentication auth) {
         paperService.checkOwner(paperId, userId(auth));
+        writingQuota.check(userId(auth));
         WriteRuns.Ticket ticket = writeRuns.start(paperId, request);
         return enqueue(paperId, userId(auth), request, ticket);
     }
@@ -89,6 +92,7 @@ public class PaperController {
     @PostMapping("/write/{paperId}/resume")
     public ApiResultVO<Map<String, Object>> resume(@PathVariable Long paperId, Authentication auth) {
         paperService.checkOwner(paperId, userId(auth));
+        writingQuota.check(userId(auth));
         WriteRuns.Ticket ticket = writeRuns.resume(paperId);
         return enqueue(paperId, userId(auth), ticket.request(), ticket);
     }
@@ -115,6 +119,7 @@ public class PaperController {
     public ApiResultVO<PaperWritingVO> writePaper(
             @RequestBody PaperWritingRequestDTO request,
             Authentication auth) {
+        writingQuota.check(userId(auth));
         return ApiResultVO.success(orchestratorService.execute(request, userId(auth)));
     }
 
@@ -148,6 +153,7 @@ public class PaperController {
     public Flux<PaperWritingVO.StepRecordVO> writePaperStream(
             @RequestBody PaperWritingRequestDTO request,
             Authentication auth) {
+        writingQuota.check(userId(auth));
         return Flux.create(sink -> {
             Thread.startVirtualThread(() -> {
                 try {
