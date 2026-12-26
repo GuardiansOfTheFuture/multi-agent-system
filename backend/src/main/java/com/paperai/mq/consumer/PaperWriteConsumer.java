@@ -25,7 +25,7 @@ public class PaperWriteConsumer {
     @Resource private OrchestratorService orchestratorService;
     @Resource private StepEventPublisher stepEventPublisher;
 
-    @RabbitListener(queues = "paperai.q.paper.write", concurrency = "1-3")
+    @RabbitListener(ackMode = "MANUAL", queues = "paperai.q.paper.write", concurrency = "1-3")
     public void handlePaperWrite(TaskMessage message, Channel channel,
                                   @Header(AmqpHeaders.DELIVERY_TAG) long deliveryTag) throws IOException {
         log.info("[MQ] 开始处理论文写作: paperId={}, taskId={}, retry={}",

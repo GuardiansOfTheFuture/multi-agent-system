@@ -22,7 +22,7 @@ public class DlqConsumer {
     @Resource private PaperService paperService;
     @Resource private StepEventPublisher stepEventPublisher;
 
-    @RabbitListener(queues = "paperai.q.dlq")
+    @RabbitListener(ackMode = "MANUAL", queues = "paperai.q.dlq")
     public void handleDlq(TaskMessage message, Channel channel,
                            @Header(AmqpHeaders.DELIVERY_TAG) long deliveryTag) throws IOException {
         log.error("[DLQ] 死信消息: taskId={}, type={}, paperId={}, retryCount={}",

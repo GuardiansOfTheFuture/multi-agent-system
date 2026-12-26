@@ -15,7 +15,7 @@ mvn -f backend/pom.xml -Dtest=TrackedWritingTest,ChatRequestTest test
 
 离线测试使用 JDK 21 和 Python 3，覆盖五步执行轨迹的 6 个恢复位置、检查点缺失或重复、文稿版本变化、执行状态和审稿分歧。条件更新在 SQLite 上回放。Maven 测试用 Mockito 模拟模型与存储，另用模拟 HTTP 请求检查传输失败时拦截器的行为。
 
-[GitHub Actions](../.github/workflows/ci.yml) 还会初始化独立的 MySQL 8.0，运行 [WriteRunsMySqlTest](../backend/src/test/java/com/paperai/service/WriteRunsMySqlTest.java)。测试用两个数据库事务同时领取同一条消息，检查暂停、恢复、迟到写入、超时接管及文稿版本变化。检查点 SQL 和行锁在 MySQL 中执行，文稿服务使用模拟对象。测试不需要真实模型或消息队列。
+[GitHub Actions](../.github/workflows/ci.yml) 还会初始化独立的 MySQL 8.0 和 RabbitMQ 4，运行 [WriteRunsMySqlTest](../backend/src/test/java/com/paperai/service/WriteRunsMySqlTest.java)。测试用两个数据库事务同时领取同一条消息，检查暂停、恢复、迟到写入、超时接管及文稿版本变化。检查点 SQL 和行锁在 MySQL 中执行，文稿服务使用模拟对象。队列测试使用实际发布器、消息转换器、写作消费者和死信消费者。模拟执行器第一次抛出异常，恢复后同一条消息投递两次，检查终稿只保存一次，并在监听器停止后检查两个队列是否清空。所有测试均不调用真实模型。
 
 ## 从页面演示
 

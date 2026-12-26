@@ -41,6 +41,17 @@ jobs:
       contents: read
     timeout-minutes: 12
     services:
+      rabbitmq:
+        image: rabbitmq:4-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: ci_user
+          RABBITMQ_DEFAULT_PASS: ci_ephemeral
+          RABBITMQ_DEFAULT_VHOST: ci_write
+        ports:
+          - 5672/tcp
+        options: >-
+          --health-cmd="rabbitmq-diagnostics -q ping"
+          --health-interval=5s --health-timeout=5s --health-retries=20
       mysql:
         image: mysql:8.0
         env:
@@ -67,6 +78,7 @@ jobs:
           MYSQL_PWD: ci_ephemeral
           MYSQL_TCP_PORT: ${{ job.services.mysql.ports[3306] }}
           TEST_MYSQL_JDBC_URL: jdbc:mysql://127.0.0.1:${{ job.services.mysql.ports[3306] }}/paper_ai?serverTimezone=UTC&allowPublicKeyRetrieval=true&useSSL=false
+          TEST_RABBIT_PORT: ${{ job.services.rabbitmq.ports[5672] }}
           TEST_MYSQL_USER: root
           TEST_MYSQL_PASSWORD: ci_ephemeral
         run: |

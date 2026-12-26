@@ -2,6 +2,11 @@ package com.paperai.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.paperai.common.BusinessException;
+import com.paperai.config.MqConfig;
+import com.paperai.event.StepEventPublisher;
+import com.paperai.mq.TaskPublisher;
+import com.paperai.mq.consumer.DlqConsumer;
+import com.paperai.mq.consumer.PaperWriteConsumer;
 import com.paperai.model.dto.PaperWritingRequestDTO;
 import com.paperai.model.entity.PaperVersion;
 import com.paperai.service.recovery.WriteRuns;
@@ -10,6 +15,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.amqp.rabbit.core.RabbitAdmin;
+import org.springframework.amqp.rabbit.listener.RabbitListenerEndpointRegistry;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -24,6 +33,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -147,5 +157,63 @@ class WriteRunsMySqlTest {
         assertThrows(BusinessException.class, () -> inTx(() -> runs.resume(id)));
         assertFalse(runs.progress(id).resumable());
         verify(papers, never()).saveVersion(anyLong(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "TEST_RABBIT_PORT", matches = "[0-9]+")
+    void brokerRoutesFailureToDeadLettersAndAcknowledgesDuplicateResume() {
+        // Use the production publisher, queues, listeners and @Transactional service. No model calls.
+        var observed = spy(runs);
+        var writer = mock(OrchestratorService.class);
+        var events = mock(StepEventPublisher.class);
+        var version = new PaperVersion();
+        version.setVersionNo(1);
+        when(papers.saveVersion(id, "FINAL", "论文终稿", "恢复稿", "AGENT", null)).thenReturn(version);
+
+        try (var app = new AnnotationConfigApplicationContext()) {
+            app.registerBean(PlatformTransactionManager.class, tx::getTransactionManager);
+            app.registerBean(WriteRuns.class, () -> observed);
+            app.registerBean(OrchestratorService.class, () -> writer);
+            app.registerBean(StepEventPublisher.class, () -> events);
+            app.registerBean(PaperService.class, () -> papers);
+            app.register(TestWritingBroker.class, MqConfig.class, TaskPublisher.class,
+                    PaperWriteConsumer.class, DlqConsumer.class);
+            app.refresh();
+            var admin = app.getBean(RabbitAdmin.class);
+            admin.initialize();
+            var tracked = app.getBean(WriteRuns.class);
+            var publisher = app.getBean(TaskPublisher.class);
+            var listeners = app.getBean(RabbitListenerEndpointRegistry.class).getListenerContainers();
+            assertEquals(2, listeners.size());
+            listeners.forEach(listener -> listener.start());
+
+            var first = tracked.start(id, original);
+            doThrow(new IllegalStateException("simulated interruption"))
+                    .doAnswer(call -> {
+                        tracked.finish(call.getArgument(0), "恢复稿", false);
+                        return null;
+                    }).when(writer).executeTracked(any());
+            publisher.publishPaperWrite(id, 5L, original, first.attemptId());
+
+            // Once in the write consumer and once in the DLQ. Only the first state transition wins.
+            await().atMost(20, TimeUnit.SECONDS).untilAsserted(() -> {
+                verify(observed, times(2)).fail(id, first.attemptId());
+                assertEquals("FAILED", tracked.progress(id).state());
+            });
+            verify(events, times(1)).publishError(eq(id), anyString());
+
+            var next = tracked.resume(id);
+            publisher.publishPaperWrite(id, 5L, original, next.attemptId());
+            publisher.publishPaperWrite(id, 5L, original, next.attemptId());
+            await().atMost(20, TimeUnit.SECONDS).untilAsserted(() -> {
+                verify(observed, times(2)).claim(id, next.attemptId());
+                assertEquals("COMPLETED", tracked.progress(id).state());
+            });
+            listeners.forEach(listener -> listener.stop());
+            verify(writer, times(2)).executeTracked(any());
+            verify(papers, times(1)).saveVersion(id, "FINAL", "论文终稿", "恢复稿", "AGENT", null);
+            assertEquals(0, admin.getQueueInfo("paperai.q.paper.write").getMessageCount());
+            assertEquals(0, admin.getQueueInfo(MqConfig.DLQ).getMessageCount());
+        }
     }
 }
