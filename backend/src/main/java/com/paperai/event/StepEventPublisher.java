@@ -60,6 +60,12 @@ public class StepEventPublisher {
         ));
     }
 
+    /** A paused model can still emit tokens. The client ignores superseded attempts. */
+    public void publishStreamDelta(Long paperId, int stepSeq, String name, String chunk, String attemptId) {
+        sendEvent(paperId, "stream", Map.of(
+                "stepSeq", stepSeq, "agentName", name, "delta", chunk, "attemptId", attemptId));
+    }
+
     public void publishNodeStatus(Long paperId, Map<String, Object> payload) {
         sendEvent(paperId, "node", payload);
     }

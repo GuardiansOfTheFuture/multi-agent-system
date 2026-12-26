@@ -53,9 +53,9 @@ export function usePaperStepSSE(paperIdRef, { onStep, onComplete, onError, onStr
           onError?.('未知错误')
         }
       }
-      // EventSource 会自动重连，但如果 paperId 已失效则断开
       connected.value = false
-      doDisconnect()
+      // A named application error is terminal. Network failures use native reconnect.
+      if (e.data) doDisconnect()
     })
 
     // EventSource 自身错误（网络断开等）
@@ -80,5 +80,5 @@ export function usePaperStepSSE(paperIdRef, { onStep, onComplete, onError, onStr
 
   onUnmounted(() => doDisconnect())
 
-  return { connected }
+  return { connected, reconnect: () => doConnect(paperIdRef.value) }
 }

@@ -15,6 +15,9 @@ import com.paperai.model.vo.PaperWritingVO;
 import com.paperai.common.Constants;
 import com.paperai.event.StepEventPublisher;
 import com.paperai.service.*;
+import com.paperai.service.recovery.WriteRuns;
+import com.paperai.service.recovery.StepReplay;
+import com.paperai.service.recovery.StepContext;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -27,6 +30,7 @@ import java.util.function.Supplier;
 @Service
 public class OrchestratorServiceImpl implements OrchestratorService {
 
+    @Resource private WriteRuns writeRuns;
     @Resource private AgentExecutor agentExecutor;
     @Resource private PaperService paperService;
     @Resource private AgentTaskService agentTaskService;
@@ -90,6 +94,23 @@ public class OrchestratorServiceImpl implements OrchestratorService {
     }
 
     @Override
+    public void executeTracked(WriteRuns.Ticket ticket) {
+        Long id = ticket.paperId();
+        PaperWritingRequestDTO req = ticket.request();
+        Paper paper = paperService.getPaperById(id);
+        StepReplay replay = writeRuns.replay(ticket);
+        AgentContext ctx = new AgentContext(ticket.runId(), req.getTopic());
+        ctx.setAttribute("ticket", ticket);
+        ctx.setAttribute("replay", replay);
+        ctx.setAttribute("userId", paper.getUserId());
+        loadKgIntoContext(ctx, paper.getKgId());
+        runSteps(id, ctx, req, new ArrayList<>(), resolveFlow(req.getFlowId()), 0, null);
+        replay.requireConsumed();
+        writeRuns.finish(ticket, StepContext.finalDraft(ctx), StepContext.review(ctx).pending());
+        stepEventPublisher.publishComplete(id);
+    }
+
+    @Override
     public void executeAsync(Long paperId, PaperWritingRequestDTO req) {
         if (isCustomFlow(req.getFlowId())) {
             Long dbId = Long.parseLong(req.getFlowId().substring(7));
@@ -134,7 +155,7 @@ public class OrchestratorServiceImpl implements OrchestratorService {
         Paper paper = paperService.createPaper(req, userId != null ? userId : 0L);
         Long paperId = paper.getId();
         AgentContext ctx = new AgentContext(UUID.randomUUID().toString(), req.getTopic());
-        ctx.setAttribute("userId", userId);
+        if (userId != null) ctx.setAttribute("userId", userId);
         loadKgIntoContext(ctx, req.getKgId());
         List<PaperWritingVO.StepRecordVO> steps = new ArrayList<>();
         FlowProfile flow = resolveFlow(req.getFlowId());
@@ -190,21 +211,22 @@ public class OrchestratorServiceImpl implements OrchestratorService {
             if (sections == null || sections.isEmpty()) sections = parseSections(outline);
             for (String sec : sections)
                 step(paperId, sec, AgentRole.WRITER, AgentDefinitions.WRITER, steps, ctx, seq, callback,
-                    () -> "请撰写论文的【" + sec + "】章节。\n基于已有大纲和研究材料展开。" + buildKgContext(ctx));
+                    () -> StepContext.sectionPrompt(ctx, sec) + buildKgContext(ctx));
         }
 
         if (flow.isReviewIteration()) {
             int maxR = flow.getForceReviewRounds() != null
                 ? flow.getForceReviewRounds()
                 : (req.getMaxReviewRounds() != null ? req.getMaxReviewRounds() : 3);
+            maxR = Math.clamp(maxR, 1, 5);
             for (int r = 1; r <= maxR; r++) {
-                step(paperId, "审稿迭代#" + r, AgentRole.REVIEWER, AgentDefinitions.REVIEWER, steps, ctx, seq, callback,
+                String review = step(paperId, "审稿迭代#" + r, AgentRole.REVIEWER, AgentDefinitions.REVIEWER, steps, ctx, seq, callback,
                     () -> buildReviewTask(ctx, null));
-                String lr = getLastReview(steps);
-                if (lr != null && !lr.contains("严重问题")) break;
+                if (StepContext.review(ctx) != StepContext.Review.REVISE) break;
                 if (r < maxR)
                     step(paperId, "修改#" + r, AgentRole.WRITER, AgentDefinitions.WRITER, steps, ctx, seq, callback,
-                        () -> "请根据审稿意见修改：" + lr);
+                        () -> "逐条处理严重问题，返回完整修订稿。来源冲突且无法核实时保留双方说法并标记待核验，不编造依据。"
+                                + "\n审稿意见：\n" + review + StepContext.researchNotes(ctx) + "\n原稿：\n" + StepContext.draft(ctx));
             }
         }
 
@@ -222,46 +244,52 @@ public class OrchestratorServiceImpl implements OrchestratorService {
     private String step(Long paperId, String name, AgentRole role, AgentDefinition def,
                         List<PaperWritingVO.StepRecordVO> steps, AgentContext ctx, int[] seqRef,
                         Consumer<PaperWritingVO.StepRecordVO> callback, Supplier<String> taskSupplier) {
-        if (isStopRequested(paperId)) throw new RuntimeException("任务已被用户停止");
-        long t = System.currentTimeMillis();
-        seqRef[0]++;
-        int seq = seqRef[0];
+        WriteRuns.Ticket ticket = ctx.getAttribute("ticket");
+        if (ticket != null) writeRuns.requireActive(ticket);
+        else if (isStopRequested(paperId)) throw new RuntimeException("任务已被用户停止");
+        int seq = ++seqRef[0];
+        String taskStr = taskSupplier.get();
+        StepReplay replay = ctx.getAttribute("replay");
+        StepReplay.Saved saved = replay == null ? null : replay.take(seq, role.getCode(), name);
+        if (saved != null) {
+            StepContext.apply(ctx, role, name, taskStr, saved.output());
+            addStep(paperId, steps, name, role, TaskStatus.COMPLETED, saved.durationMs(),
+                    truncate(saved.output(), 100), saved.output(), callback);
+            return saved.output();
+        }
 
-        int ver = paperService.getPaperById(paperId).getCurrentVersion();
-        Task task = agentTaskService.createTask(paperId, role.getCode(), null, name, ver);
+        long started = System.nanoTime();
+        int ver = ticket == null ? paperService.getPaperById(paperId).getCurrentVersion() : ticket.version();
+        Task task = agentTaskService.createTask(paperId, role.getCode(), seq, name, ver);
         agentTaskService.updateStatus(task.getId(), TaskStatus.IN_PROGRESS);
-        log.info("→ Step#{}: [{}] {} 开始...", seq, role.getDisplayName(), name);
-        stepEventPublisher.publishStreamToken(paperId, seq, name, "");
-
+        Consumer<String> stream = ticket == null
+                ? chunk -> stepEventPublisher.publishStreamToken(paperId, seq, name, chunk)
+                : chunk -> stepEventPublisher.publishStreamDelta(paperId, seq, name, chunk, ticket.attemptId());
+        stream.accept("");
+        String result;
+        long elapsed;
         try {
-            String taskStr = taskSupplier.get();
             Long userId = ctx.getAttribute("userId");
             String augmented = knowledgeService.augment(taskStr, userId);
-            String result = agentExecutor.executeStream(def, augmented,
-                full -> stepEventPublisher.publishStreamToken(paperId, seq, name, full));
-
-            if (role == AgentRole.RESEARCHER) ctx.setResearchOutput(result);
-            else if (role == AgentRole.WRITER) {
-                String sectionTitle = extractSectionTitle(taskStr, result);
-                if (sectionTitle != null) ctx.addSection(sectionTitle, result);
-            } else if (role == AgentRole.REVIEWER) {
-                String summary = extractReviewSummary(result);
-                if (!summary.isEmpty()) ctx.addReviewComment(summary);
-            }
-
-            long elapsed = System.currentTimeMillis() - t;
-            agentTaskService.updateOutput(task.getId(), result, elapsed);
-            log.info("  ✓ [{}] {} 完成 ({}ms)", role.getDisplayName(), name, elapsed);
-            addStep(paperId, steps, name, role, TaskStatus.COMPLETED, elapsed, truncate(result, 100), result, callback);
-            return result;
-        } catch (Exception e) {
-            long elapsed = System.currentTimeMillis() - t;
-            log.error("  ✗ [{}] {} 失败: {}", role.getDisplayName(), name, e.getMessage());
-            agentTaskService.updateOutput(task.getId(), e.getMessage(), elapsed);
+            if (ticket != null) writeRuns.requireActive(ticket);
+            result = agentExecutor.executeStream(def, augmented, stream);
+            if (result == null || result.isBlank()) throw new IllegalStateException("Agent 返回为空");
+            elapsed = (System.nanoTime() - started) / 1_000_000;
+            if (ticket == null) agentTaskService.updateOutput(task.getId(), result, elapsed);
+            else writeRuns.checkpoint(ticket, task.getId(), result, elapsed);
+        } catch (WriteRuns.Superseded e) {
+            agentTaskService.updateStatus(task.getId(), TaskStatus.SKIPPED);
+            throw e;
+        } catch (RuntimeException e) {
             agentTaskService.updateStatus(task.getId(), TaskStatus.FAILED);
-            addStep(paperId, steps, name, role, TaskStatus.FAILED, elapsed, e.getMessage(), e.getMessage(), callback);
+            if (ticket != null) writeRuns.requireActive(ticket);
+            addStep(paperId, steps, name, role, TaskStatus.FAILED,
+                    (System.nanoTime() - started) / 1_000_000, "步骤执行失败", null, callback);
             throw e;
         }
+        StepContext.apply(ctx, role, name, taskStr, result);
+        addStep(paperId, steps, name, role, TaskStatus.COMPLETED, elapsed, truncate(result, 100), result, callback);
+        return result;
     }
 
     private void addStep(Long paperId, List<PaperWritingVO.StepRecordVO> steps, String name, AgentRole role,
@@ -278,9 +306,11 @@ public class OrchestratorServiceImpl implements OrchestratorService {
     private PaperWritingVO finish(Long paperId, AgentContext ctx, long start,
                                    List<PaperWritingVO.StepRecordVO> steps,
                                    Consumer<PaperWritingVO.StepRecordVO> callback) {
-        String draft = buildFinalDraft(ctx);
+        String draft = StepContext.finalDraft(ctx);
         ctx.setFinalDraft(draft);
-        paperService.saveVersion(paperId, "FINAL", "论文终稿", draft);
+        boolean pending = StepContext.review(ctx).pending();
+        paperService.saveVersion(paperId, pending ? "REVIEWED" : "FINAL",
+                pending ? "审稿意见待复核" : "论文终稿", draft);
         paperService.updateStatus(paperId, Constants.PAPER_STATUS_COMPLETED);
         long total = System.currentTimeMillis() - start;
         log.info("===== 写作完成 paperId={}，总耗时 {}ms =====", paperId, total);
@@ -317,52 +347,10 @@ public class OrchestratorServiceImpl implements OrchestratorService {
         return list.isEmpty() ? List.of("引言", "相关工作", "方法", "实验", "结论") : list;
     }
 
-    private String getLastReview(List<PaperWritingVO.StepRecordVO> steps) {
-        for (int i = steps.size() - 1; i >= 0; i--)
-            if (steps.get(i).getAgentRole() == AgentRole.REVIEWER) return steps.get(i).getSummary();
-        return null;
-    }
-
-    private String extractSectionTitle(String task, String response) {
-        int start = task.indexOf("【");
-        int end = task.indexOf("】");
-        if (start != -1 && end > start) return task.substring(start + 1, end);
-        if (response != null && response.startsWith("### ")) {
-            int lineEnd = response.indexOf("\n");
-            if (lineEnd != -1) return response.substring(4, lineEnd).trim();
-        }
-        return null;
-    }
-
-    private String extractReviewSummary(String response) {
-        if (response == null) return "";
-        StringBuilder summary = new StringBuilder();
-        int overallIdx = response.indexOf("### 总体评价");
-        if (overallIdx != -1) {
-            int afterOverall = overallIdx + "### 总体评价".length();
-            int nextSection = response.indexOf("### ", afterOverall);
-            String overall = nextSection != -1 ?
-                    response.substring(afterOverall, nextSection).trim() :
-                    response.substring(afterOverall).trim();
-            summary.append("总体评价: ").append(overall.length() > 100 ?
-                    overall.substring(0, 100) + "..." : overall);
-        }
-        return summary.toString();
-    }
-
     private String buildReviewTask(AgentContext ctx, String kgDataOverride) {
-        StringBuilder paperContent = new StringBuilder();
-        paperContent.append("论文标题: ").append(ctx.getTopic()).append("\n\n");
-        if (ctx.getAbstractText() != null)
-            paperContent.append("摘要:\n").append(ctx.getAbstractText()).append("\n\n");
-        if (!ctx.getSections().isEmpty()) {
-            paperContent.append("正文:\n");
-            ctx.getSections().forEach((title, content) -> {
-                paperContent.append("### ").append(title).append("\n");
-                paperContent.append(content).append("\n\n");
-            });
-        }
-        String task = "请对上述论文内容进行全面审阅，从创新性、方法学、逻辑一致性、表达质量等维度给出详细评审意见。";
+        String task = "请对照调研材料和文稿，检查方法、证据冲突、逻辑和表达。"
+                + "在“### 严重问题”下列出冲突所在章节、矛盾的主张及修改建议。没有严重问题时仅写“无”。"
+                + StepContext.researchNotes(ctx) + "\n待审文稿：\n" + StepContext.draft(ctx);
         String kgData = kgDataOverride != null ? kgDataOverride : ctx.getKgGraphData();
         if (kgData != null && !kgData.isBlank()) {
             try {
@@ -387,15 +375,7 @@ public class OrchestratorServiceImpl implements OrchestratorService {
     }
 
     private String buildPolishTask(AgentContext ctx) {
-        StringBuilder fullText = new StringBuilder();
-        fullText.append("论文标题: ").append(ctx.getTopic()).append("\n\n");
-        if (ctx.getAbstractText() != null)
-            fullText.append("摘要:\n").append(ctx.getAbstractText()).append("\n\n");
-        if (!ctx.getSections().isEmpty())
-            ctx.getSections().forEach((title, content) ->
-                fullText.append("### ").append(title).append("\n").append(content).append("\n\n"));
-        return fullText + "\n\n请对上述论文全文进行润色，包括语法修正、表达优化、格式规范检查。\n" +
-                "注意保持学术风格，不做内容上的实质性修改。";
+        return StepContext.draft(ctx) + "\n请润色以上论文并返回完整 Markdown 正文，保留题目、各章、数字、引用和待核验标注。";
     }
 
     private String buildFinalReviewTask(AgentContext ctx) {
@@ -409,7 +389,7 @@ public class OrchestratorServiceImpl implements OrchestratorService {
             summary.append("\n审稿意见摘要:\n");
             ctx.getReviewComments().forEach(c -> summary.append("  - ").append(c).append("\n"));
         }
-        return "请对以下论文进行最终审核。\n\n" + summary + "\n" +
+        return "请对以下论文进行最终审核。\n\n" + summary + "\n" + StepContext.finalDraft(ctx) + "\n" +
                 "请从以下方面综合评价：\n1. 研究贡献和创新点\n2. 方法学严谨性\n3. 论证完整性和逻辑性\n" +
                 "4. 写作质量\n5. 整体学术水平\n\n请给出是否建议发表/提交的明确结论，并附上最终改进建议。";
     }
@@ -454,14 +434,6 @@ public class OrchestratorServiceImpl implements OrchestratorService {
         } catch (Exception ex) { return ""; }
     }
 
-    private String buildFinalDraft(AgentContext ctx) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("# ").append(ctx.getTopic()).append("\n\n");
-        if (ctx.getAbstractText() != null) sb.append("## 摘要\n").append(ctx.getAbstractText()).append("\n\n");
-        ctx.getSections().forEach((t, c) -> sb.append("## ").append(t).append("\n").append(c).append("\n\n"));
-        return sb.toString();
-    }
-
     private PaperWritingVO toWritingVO(Long paperId, AgentContext ctx, List<PaperWritingVO.StepRecordVO> steps,
                                        long totalMs, String finalDraft) {
         PaperWritingVO vo = new PaperWritingVO();
@@ -473,7 +445,8 @@ public class OrchestratorServiceImpl implements OrchestratorService {
             return sv;
         }).toList());
         vo.setReviewComments(ctx.getReviewComments()); vo.setSteps(steps);
-        vo.setStatus(ctx.getFinalDraft() != null ? "COMPLETED" : "PARTIAL");
+        vo.setStatus(ctx.getFinalDraft() == null ? "PARTIAL"
+                : StepContext.review(ctx).pending() ? "REVIEW_REQUIRED" : "COMPLETED");
         vo.setTotalDurationMs(totalMs); vo.setCreatedAt(ctx.getCreatedAt());
         return vo;
     }

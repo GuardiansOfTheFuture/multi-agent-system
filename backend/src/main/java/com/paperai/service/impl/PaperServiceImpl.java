@@ -113,10 +113,14 @@ public class PaperServiceImpl implements PaperService {
     @Override
     @CacheEvict(value = "papers", key = "#id")
     public void updateStatus(Long id, String status) {
-        Paper paper = self.getPaperById(id);
-        paper.setStatus(status);
-        paperMapper.updateById(paper);
-        evictUserListCache(paper.getUserId());
+        // A cached entity may still contain the version number from before saveVersion.
+        Paper current = paperMapper.selectById(id);
+        if (current == null) throw new BusinessException(ResultCode.NOT_FOUND, "论文不存在");
+        Paper patch = new Paper();
+        patch.setId(id);
+        patch.setStatus(status);
+        paperMapper.updateById(patch);
+        evictUserListCache(current.getUserId());
     }
 
     @Override
@@ -156,6 +160,10 @@ public class PaperServiceImpl implements PaperService {
     })
     public PaperVersion saveVersion(Long paperId, String stage, String summary, String content,
                                     String editType, String changeSummary) {
+        // Manual saves and checkpoint completion take the same row lock before allocating a version.
+        Paper current = paperMapper.selectOne(new LambdaQueryWrapper<Paper>()
+                .eq(Paper::getId, paperId).last("FOR UPDATE"));
+        if (current == null) throw new BusinessException(ResultCode.NOT_FOUND, "论文不存在");
         Integer nextNo = paperVersionMapper.nextVersionNo(paperId);
 
         PaperVersion pv = new PaperVersion();
@@ -170,7 +178,8 @@ public class PaperServiceImpl implements PaperService {
         paperVersionMapper.insert(pv);
 
         // 更新 paper 表 current_version
-        Paper paper = self.getPaperById(paperId);
+        Paper paper = new Paper();
+        paper.setId(paperId);
         paper.setCurrentVersion(nextNo);
         paperMapper.updateById(paper);
 

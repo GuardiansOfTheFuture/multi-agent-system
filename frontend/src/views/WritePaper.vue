@@ -157,7 +157,7 @@
                 </a-col>
               </a-row>
               <div style="color: #999; font-size: 11px; margin-top: 2px">
-                AI 将自动对生成的论文进行多轮审稿和修改，轮次越多质量越高但耗时越长
+                标准流程在发现严重问题时修订并复审，达到轮次上限仍有问题的版本会标为待复核。
               </div>
             </a-form-item>
 
@@ -181,6 +181,12 @@
                 开始写作
               </a-button>
             </a-form-item>
+            <a-form-item v-if="checkpoint?.resumable && phase === 'idle'">
+              <a-button block type="primary" @click="handleResume">
+                继续原任务 · 已保存 {{ checkpoint.completedSteps }} 步
+              </a-button>
+              <div>沿用原参数，重新执行未完成步骤。另点“开始写作”会替换原检查点。</div>
+            </a-form-item>
             <a-form-item v-if="phase === 'writing'">
               <a-button danger size="large" block @click="showStopConfirm = true">
                 <template #icon><stop-outlined /></template>
@@ -202,12 +208,12 @@
               ok-type="danger"
               @ok="handleStop"
             >
-              <p>停止后已生成的内容将保存为当前版本，您可以稍后继续编辑。</p>
+              <p>预设流程会保留已完成步骤。恢复时将重新执行中断的步骤，可能再次消耗模型额度。自定义流程需重新开始。</p>
             </a-modal>
 
             <!-- 写作中参数修改提示 -->
             <div v-if="phase === 'writing' && paramModified" class="param-hint">
-              💡 参数已修改，将在当前步骤完成后生效
+              参数改动只用于新任务，续写使用原始参数。
             </div>
           </a-form>
         </a-card>
@@ -242,6 +248,14 @@
                 </a-tag>
               </span>
             </template>
+
+            <a-alert
+              v-if="phase === 'done' && checkpoint?.state === 'REVIEW_REQUIRED'"
+              type="warning" show-icon
+              message="文稿已保存，审稿意见待复核"
+              description="本轮仍有严重问题，或审稿结果缺少明确结论。请查看论文详情中的审稿意见。"
+            />
+            <a-button v-if="phase === 'done'" type="link" @click="viewDetail">查看文稿与审稿意见</a-button>
 
             <!-- ====== 分步进度指示器 ====== -->
             <div class="progress-section">
@@ -283,11 +297,11 @@
             </div>
 
             <!-- 等待第一个步骤或处于连接中 -->
-            <div v-if="!(currentResult?.steps?.length) && !streamingText && sseConnected" class="waiting-hint">
+            <div v-if="phase === 'writing' && !(currentResult?.steps?.length) && !streamingText && sseConnected" class="waiting-hint">
               <loading-outlined spin style="font-size: 20px; margin-bottom: 8px; display: block" />
               <span>正在等待写作引擎返回第一步...</span>
             </div>
-            <div v-if="!(currentResult?.steps?.length) && !streamingText && !sseConnected" class="waiting-hint">
+            <div v-if="phase === 'writing' && !(currentResult?.steps?.length) && !streamingText && !sseConnected" class="waiting-hint">
               <loading-outlined spin style="font-size: 20px; margin-bottom: 8px; display: block" />
               <span>正在连接服务器...</span>
             </div>
@@ -331,9 +345,10 @@
 
         <!-- 错误 -->
         <a-card v-if="phase === 'error'" :bordered="false" class="result-card">
-          <a-result status="error" title="写作服务异常" :sub-title="errorMsg">
+          <a-result status="error" :title="checkpoint?.state === 'PAUSED' ? '写作已暂停' : '本次写作未完成'" :sub-title="errorMsg">
             <template #extra>
-              <a-button type="primary" @click="handleRetry">重试</a-button>
+              <a-button v-if="checkpoint?.resumable" type="primary" @click="handleResume">从检查点继续</a-button>
+              <a-button v-else @click="refreshCheckpoint(currentPaperId)">刷新任务状态</a-button>
               <a-button @click="resetToIdle">返回</a-button>
             </template>
           </a-result>
@@ -346,7 +361,7 @@
 <script setup>
 import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { createPaper, startWriting, stopWriting, getFlowList, getPaperList, getPaperDetail, listKg } from '@/api'
+import { createPaper, startWriting, stopWriting, getWriteCheckpoint, resumeWriting, getFlowList, getPaperList, getPaperDetail, listKg } from '@/api'
 import { usePaperStepSSE } from '@/composables/usePaperStepSSE'
 import { message } from 'ant-design-vue'
 import MarkdownRender from '@/components/MarkdownRender.vue'
@@ -380,20 +395,30 @@ async function loadPendingPapers() {
   try {
     const res = await getPaperList()
     const data = res.data || {}
-    pendingPapers.value = (data.records || []).filter(p => p.status === 'DRAFT' || p.status === 'FAILED')
+    pendingPapers.value = (data.records || []).filter(p => ['DRAFT', 'FAILED', 'PAUSED', 'WRITING'].includes(p.status))
   } catch (_) {}
 }
 
 async function onPaperSelect(paperId) {
+  checkpoint.value = null
   if (!paperId) { resetTaskForm(); return }
   try {
     const res = await getPaperDetail(paperId)
+    if (paperId !== selectedPaperId.value) return
     const paper = res?.data
     if (paper) {
       form.topic = paper.title || ''
       form.description = paper.description || ''
       form.keywords = paper.keywords || ''
       if (paper.flowId) selectedFlowId.value = paper.flowId
+      await refreshCheckpoint(paperId)
+      if (checkpoint.value?.paperId === paperId && !checkpoint.value.resumable
+          && ['QUEUED', 'RUNNING'].includes(checkpoint.value.state)) {
+        currentPaperId.value = paperId
+        attemptId.value = checkpoint.value.attemptId
+        currentResult.value = { steps: [] }
+        phase.value = 'writing'
+      }
     }
   } catch (_) {}
 }
@@ -412,13 +437,38 @@ const phase = ref('idle')           // idle | creating | writing | done | error
 const errorMsg = ref('')
 const currentResult = ref(null)     // { steps: [...] }
 const currentPaperId = ref(null)
+const checkpoint = ref(null)
+const attemptId = ref(null)
+let checkpointRequest = 0
+
+async function refreshCheckpoint(pid) {
+  if (!pid) return
+  const request = ++checkpointRequest
+  try {
+    const { data } = await getWriteCheckpoint(pid)
+    if (request !== checkpointRequest) return
+    if (pid !== (currentPaperId.value || selectedPaperId.value)) return
+    checkpoint.value = { ...data, paperId: pid }
+    if (currentPaperId.value === pid) attemptId.value = data.attemptId
+    if (currentPaperId.value === pid && ['COMPLETED', 'REVIEW_REQUIRED'].includes(data.state)) {
+      streamingText.value = ''
+      localStorage.setItem('paperai_done', 'true')
+      phase.value = 'done'
+    } else if (currentPaperId.value === pid && phase.value === 'writing'
+        && (data.resumable || ['PAUSED', 'FAILED'].includes(data.state))) {
+      phase.value = 'error'
+      errorMsg.value = data.resumable ? '可从最后一个已完成的步骤继续' : '论文版本已变化，请返回后重新开始'
+    }
+  } catch (_) { /* Older backends have no checkpoint API. */ }
+}
 // 当前步骤的流式文本（步骤完成后清空）
 const streamingText = ref('')
 const streamingStepName = ref('')
 
 // SSE 连接状态（由 hook 暴露）
-const { connected: sseConnected } = usePaperStepSSE(currentPaperId, {
+const { connected: sseConnected, reconnect } = usePaperStepSSE(currentPaperId, {
   onStep: (step) => {
+    if (phase.value !== 'writing') return
     if (!currentResult.value) {
       currentResult.value = { steps: [] }
     }
@@ -442,24 +492,29 @@ const { connected: sseConnected } = usePaperStepSSE(currentPaperId, {
   },
   // 新增：流式 token 回调
   onStream: (data) => {
+    if (phase.value !== 'writing' || (data.attemptId && data.attemptId !== attemptId.value)) return
+    if (data.delta !== undefined) {
+      if (data.delta === '' || streamingStepName.value !== data.agentName) streamingText.value = ''
+      streamingText.value += data.delta
+    } else {
+      streamingText.value = data.fullText
+    }
     streamingStepName.value = data.agentName
-    streamingText.value = data.fullText
   },
   onComplete: () => {
     if (phase.value !== 'writing') return
     phase.value = 'done'
-    message.success('论文写作完成！')
-    // 3 秒后自动重置页面
-    setTimeout(() => {
-      if (phase.value === 'done') resetToIdle()
-    }, 3000)
+    streamingText.value = ''
+    localStorage.setItem('paperai_done', 'true')
+    refreshCheckpoint(currentPaperId.value)
   },
   onError: (err) => {
     if (phase.value !== 'writing') return
     phase.value = 'error'
     errorMsg.value = err
-    message.error('写作出错: ' + err)
-    currentPaperId.value = null
+    if (err.includes('已暂停')) message.info(err)
+    else message.error('写作出错: ' + err)
+    refreshCheckpoint(currentPaperId.value)
   }
 })
 
@@ -509,9 +564,6 @@ watch(
   () => { if (phase.value === 'writing') paramModified.value = true },
   { deep: true }
 )
-
-// 缓存最近一次请求参数，用于重试
-const lastRequest = ref(null)
 
 function getSections() {
   return form.sections.filter(s => s.trim())
@@ -590,64 +642,38 @@ onMounted(async () => {
   if (queryPaperId) {
     selectedPaperId.value = Number(queryPaperId)
     await onPaperSelect(selectedPaperId.value)
+    return
   }
 
   const savedId = localStorage.getItem('paperai_paperId')
   const savedSteps = localStorage.getItem('paperai_steps')
-  const savedDone = localStorage.getItem('paperai_done')
 
   if (!savedId) return
 
   const pid = Number(savedId)
   if (!pid) return
 
-  currentPaperId.value = pid
-  currentResult.value = { steps: savedSteps ? JSON.parse(savedSteps) : [] }
-
-  if (savedDone === 'true') {
-    // 之前已完成
-    phase.value = 'done'
-    return
-  }
-
-  // savedDone !== 'true' — 可能还在进行中，也可能已经完成但没写标记
-  // 去后端查一下这个 paper 的实际状态
   try {
-    const { default: axios } = await import('axios')
-    const res = await axios.get(`/api/paper/${pid}`)
-    const paper = res?.data?.data
-    if (paper) {
-      if (paper.status === 'COMPLETED') {
-        // 后端显示已完成，但前端没标记 — 更新为 done
-        localStorage.setItem('paperai_done', 'true')
-        phase.value = 'done'
-        return
-      }
-      if (paper.status === 'FAILED') {
-        // 后端显示失败
-        phase.value = 'error'
-        errorMsg.value = '论文写作失败'
-        return
-      }
+    const { data: paper } = await getPaperDetail(pid)
+    if (!paper) return
+    currentPaperId.value = pid
+    currentResult.value = { steps: savedSteps ? JSON.parse(savedSteps) : [] }
+    if (paper.status === 'COMPLETED') {
+      phase.value = 'done'
+      await refreshCheckpoint(pid)
+      return
     }
-  } catch (_) {
-    // 后端不可达，忽略
-  }
-
-  // 后端确认还在进行中，恢复 writing 状态
-  // 设置超时：如果 30 秒内没收到任何步骤，自动变为 idle
-  phase.value = 'writing'
-
-  if (!currentResult.value?.steps?.length) {
-    // 没有任何步骤记录 — 可能是个无效会话，10 秒后自动重置
-    setTimeout(() => {
-      if (phase.value === 'writing' && !(currentResult.value?.steps?.length)) {
-        message.warning('未检测到写作活动，已自动重置')
-        resetToIdle()
-      }
-    }, 10000)
-  }
+    phase.value = ['PAUSED', 'FAILED'].includes(paper.status) ? 'error' : 'writing'
+    errorMsg.value = '原文稿及已完成的步骤仍然保留'
+    await refreshCheckpoint(pid)
+  } catch (_) { resetToIdle() }
 })
+
+// A fast replay can finish before EventSource has connected.
+const pollJob = setInterval(() => {
+  if (phase.value === 'writing') refreshCheckpoint(currentPaperId.value)
+}, 12000)
+onUnmounted(() => clearInterval(pollJob))
 
 async function handleWrite() {
   if (!form.topic) {
@@ -666,7 +692,9 @@ async function handleWrite() {
     flowId: selectedFlowId.value,
     kgId: form.kgId
   }
-  lastRequest.value = reqData
+  checkpoint.value = null
+  ++checkpointRequest
+  attemptId.value = null
 
   phase.value = 'creating'
   currentResult.value = { steps: [] }
@@ -691,9 +719,10 @@ async function handleWrite() {
     phase.value = 'writing'
 
     // 4. 异步启动写作
-    await startWriting(paperId, reqData)
+    const { data } = await startWriting(paperId, reqData)
+    if (currentPaperId.value === paperId) attemptId.value = data.taskId
   } catch (e) {
-    if (phase.value === 'writing') return // WebSocket 错误已处理
+    await refreshCheckpoint(currentPaperId.value)
     phase.value = 'error'
     errorMsg.value = '写作请求失败: ' + (e.message || '未知错误')
     message.error(errorMsg.value)
@@ -702,30 +731,56 @@ async function handleWrite() {
 
 async function handleStop() {
   showStopConfirm.value = false
-  if (!currentPaperId.value) return
+  const pid = currentPaperId.value
+  if (!pid) return
   try {
-    await stopWriting(currentPaperId.value)
-    message.info('写作已停止，内容已保存')
-  } catch (e) {
-    message.error('停止请求失败: ' + e.message)
-  }
-  // 清理 SSE 连接和本地状态
-  currentPaperId.value = null
-  phase.value = 'idle'
-  localStorage.removeItem('paperai_paperId')
-  localStorage.removeItem('paperai_steps')
-  localStorage.removeItem('paperai_done')
+    const res = await stopWriting(pid)
+    if (res.data.status === 'PAUSED') {
+      phase.value = 'error'
+      errorMsg.value = '已保存完成的步骤，未完成步骤将在恢复时重新执行'
+      await refreshCheckpoint(pid)
+    } else {
+      resetToIdle()
+    }
+  } catch (e) { message.error('停止请求失败: ' + e.message) }
 }
 
-function handleRetry() {
-  // 清除错误状态，重新进入 idle
-  phase.value = 'idle'
+async function handleResume() {
+  if (!checkpoint.value?.resumable || !['idle', 'error'].includes(phase.value)) return
+  const pid = checkpoint.value.paperId
+  const same = currentPaperId.value === pid
+  currentPaperId.value = pid
+  currentResult.value = { steps: [] }
+  streamingText.value = ''
+  streamingStepName.value = ''
   errorMsg.value = ''
-  // 重新点击
-  if (form.topic) handleWrite()
+  checkpoint.value = null
+  ++checkpointRequest
+  attemptId.value = null
+  localStorage.setItem('paperai_paperId', pid)
+  localStorage.setItem('paperai_done', 'false')
+  localStorage.removeItem('paperai_steps')
+  phase.value = 'writing'
+  if (same) reconnect()
+  try {
+    const { data } = await resumeWriting(pid)
+    if (currentPaperId.value !== pid) return
+    attemptId.value = data.taskId
+    await refreshCheckpoint(pid)
+  } catch (e) {
+    errorMsg.value = e.message || '恢复请求失败'
+    phase.value = 'error'
+    await refreshCheckpoint(pid)
+  }
 }
 
 function resetToIdle() {
+  ++checkpointRequest
+  attemptId.value = null
+  streamingText.value = ''
+  streamingStepName.value = ''
+  checkpoint.value = null
+  selectedPaperId.value = null
   phase.value = 'idle'
   errorMsg.value = ''
   currentPaperId.value = null

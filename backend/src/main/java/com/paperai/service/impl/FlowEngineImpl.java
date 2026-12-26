@@ -302,6 +302,7 @@ public class FlowEngineImpl implements FlowEngineService {
         s.stepSeq++;
         int seq = s.stepSeq;
         int ver = paperService.getPaperById(s.paperId).getCurrentVersion();
+        long taskStarted = System.nanoTime();
         Task taskRecord = agentTaskService.createTask(s.paperId, role.getCode(), null, label, ver);
         agentTaskService.updateStatus(taskRecord.getId(), TaskStatus.IN_PROGRESS);
 
@@ -339,7 +340,7 @@ public class FlowEngineImpl implements FlowEngineService {
                 ? agentExecutor.executeWithConfig(def, augmentedTask, onToken, nodeClient, customPrompt)
                 : agentExecutor.executeStream(def, augmentedTask, onToken);
 
-            agentTaskService.updateOutput(taskRecord.getId(), result, System.currentTimeMillis());
+            agentTaskService.updateOutput(taskRecord.getId(), result, (System.nanoTime() - taskStarted) / 1_000_000);
             s.nodeOutputs.put(nodeId, result);
             s.lastAgentNodeId = nodeId;
 
@@ -360,7 +361,7 @@ public class FlowEngineImpl implements FlowEngineService {
             log.info("  ✓ [{}] {} 完成 (node={})", role.getDisplayName(), label, nodeId);
             return result;
         } catch (Exception e) {
-            agentTaskService.updateOutput(taskRecord.getId(), e.getMessage(), System.currentTimeMillis());
+            agentTaskService.updateOutput(taskRecord.getId(), e.getMessage(), (System.nanoTime() - taskStarted) / 1_000_000);
             agentTaskService.updateStatus(taskRecord.getId(), TaskStatus.FAILED);
             throw e;
         }

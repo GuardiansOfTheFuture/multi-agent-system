@@ -33,3 +33,60 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run build
+
+  recovery:
+    name: 预设写作（断点回放与模拟中断）
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 12
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379/tcp
+        options: --health-cmd="redis-cli ping" --health-interval=5s --health-timeout=3s --health-retries=10
+      rabbitmq:
+        image: rabbitmq:4-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: ci_user
+          RABBITMQ_DEFAULT_PASS: ci_ephemeral
+          RABBITMQ_DEFAULT_VHOST: ci_write
+        ports:
+          - 5672/tcp
+        options: >-
+          --health-cmd="rabbitmq-diagnostics -q ping"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci_ephemeral
+          MYSQL_ROOT_HOST: '%'
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=5s --health-timeout=4s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: 离线重放与条件更新
+        run: python3 backend/checks/check.py
+      - name: 测试并发领取、回放及旧任务隔离（不连接模型服务）
+        env:
+          MYSQL_PWD: ci_ephemeral
+          MYSQL_TCP_PORT: ${{ job.services.mysql.ports[3306] }}
+          TEST_MYSQL_JDBC_URL: jdbc:mysql://127.0.0.1:${{ job.services.mysql.ports[3306] }}/paper_ai?serverTimezone=UTC&allowPublicKeyRetrieval=true&useSSL=false
+          TEST_REDIS_PORT: ${{ job.services.redis.ports[6379] }}
+          TEST_RABBIT_PORT: ${{ job.services.rabbitmq.ports[5672] }}
+          TEST_MYSQL_USER: root
+          TEST_MYSQL_PASSWORD: ci_ephemeral
+        run: |
+          mysql -h 127.0.0.1 -P "$MYSQL_TCP_PORT" -u root < backend/sql/init.sql
+          mvn -B -ntp -f backend/pom.xml -Dtest=TrackedWritingTest,ChatRequestTest,WriteRunsMySqlTest,UsageAndQuotaTest test
