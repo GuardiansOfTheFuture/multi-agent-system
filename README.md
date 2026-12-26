@@ -150,3 +150,23 @@ cd backend && mvn spring-boot:run
 # 4. 前端 :5173
 cd frontend && npm install && npm run dev
 ```
+
+---
+
+## Python 后端（backend-py）
+
+与 Java 后端并行的 FastAPI + LangGraph 实现（AI 对话写作、知识图谱、流程画布等），依赖 MySQL 与 Redis。
+
+```bash
+# 1. 配置（必填项见文件内注释；未配好时启动日志与 /health 会明确提醒）
+cp backend-py/.env.example backend-py/.env
+
+# 2. 安装依赖并启动（在 backend-py 目录下）
+cd backend-py && pip install -r requirements.txt
+uvicorn app.main:app --reload --port 8000
+
+# 3. 健康检查：配置齐全返回 status=ok，缺配置返回 degraded 并说明原因
+curl http://localhost:8000/health
+```
+
+业务链路测试（零第三方依赖）：`python3 -m unittest discover -s backend-py/tests -v`

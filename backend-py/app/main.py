@@ -5,6 +5,8 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from .api import auth, agent, paper, flow, user, knowledge_graph, knowledge, chat
+from .config import get_settings
+from .core.config_check import check_settings, health_payload
 from .core.security import decode_token
 
 logging.basicConfig(
@@ -26,7 +28,7 @@ async def log_requests(request: Request, call_next):
     query = str(request.query_params) if request.query_params else ""
 
     # 跳过健康检查日志
-    if path == "/api/paper/health":
+    if path in ("/health", "/api/paper/health"):
         return await call_next(request)
 
     # 提取当前用户（不消耗 body）
@@ -72,7 +74,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     log.error("未处理异常 %s %s: %s", request.method, request.url.path, exc, exc_info=True)
     return JSONResponse(
         status_code=500,
-        content={"code": 500, "message": str(exc)[:200], "data": None},
+        content={"code": 500, "message": "服务器内部错误，请稍后重试；如持续出现请查看后端日志", "data": None},
     )
 
 
@@ -92,6 +94,9 @@ async def startup():
     tool_registry.register(CitationFormatterTool())
     log.info("已注册 %d 个工具", len(tool_registry.list_tools()))
 
+    for issue in check_settings(get_settings()):
+        log.warning("配置提醒[%s] %s", issue["code"], issue["message"])
+
     log.info("========== PaperAI Python Backend 启动 ==========")
     log.info("数据库连接池已初始化")
 
@@ -109,6 +114,13 @@ async def shutdown():
         except AttributeError:
             r.close()
     log.info("资源已释放")
+
+
+@app.get("/health")
+async def health():
+    """健康检查：配置缺失/仍用开发默认值时返回 degraded 并说明原因
+    （只报问题类型，不回显任何密钥或口令）。"""
+    return health_payload(get_settings())
 
 
 @app.get("/")

@@ -1,16 +1,35 @@
 from pydantic import BaseModel, model_validator
 from datetime import datetime
 
+from ..core.validation import validate_credentials
+
 
 class LoginRequest(BaseModel):
     username: str
     password: str
+
+    @model_validator(mode="after")
+    def _check_credentials(self):
+        # 登录只查非空与用户名格式，不套新密码长度规则，避免老用户被挡
+        cleaned = validate_credentials(self.username, self.password)
+        self.username = cleaned["username"]
+        return self
 
 
 class RegisterRequest(BaseModel):
     username: str
     password: str
     email: str | None = None
+
+    @model_validator(mode="after")
+    def _check_credentials(self):
+        cleaned = validate_credentials(
+            self.username, self.password, self.email,
+            require_min_length=True,
+        )
+        self.username = cleaned["username"]
+        self.email = cleaned["email"]
+        return self
 
 
 class UserVO(BaseModel):
