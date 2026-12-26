@@ -12,7 +12,9 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.client.ClientHttpRequestInterceptor;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.web.client.RestClient;
 
@@ -65,30 +67,29 @@ public class AiConfig {
                     converters.removeIf(c -> c instanceof MappingJackson2HttpMessageConverter);
                     converters.add(0, converter);
                 })
-                .requestInterceptor((request, body, execution) -> {
-                    // 给 MiMo 请求注入 thinking:disabled，防止返回 reasoning_content
-                    if (request.getMethod() != null && request.getMethod().name().equals("POST")) {
-                        try {
-                            String uri = request.getURI().toString();
-                            if (uri.contains("/chat/completions") && body instanceof byte[] bytes) {
-                                String json = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
-                                if (!json.contains("\"thinking\"")) {
-                                    // 在 JSON 末尾的 } 前插入 thinking 参数
-                                    json = json.replaceAll("\\}\\s*$", ",\"thinking\":{\"type\":\"disabled\"}}");
-                                    return execution.execute(request, new org.springframework.http.HttpEntity<>(
-                                            json.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                                            request.getHeaders()));
-                                }
-                            }
-                        } catch (Exception ignored) {}
-                    }
-                    return execution.execute(request, body);
-                });
+                .requestInterceptor(chatRequest(mapper));
         return OpenAiApi.builder()
                 .baseUrl(baseUrl)
                 .apiKey(apiKey)
                 .restClientBuilder(restClientBuilder)
                 .build();
+    }
+
+    static ClientHttpRequestInterceptor chatRequest(ObjectMapper mapper) {
+        return (request, body, execution) -> {
+            byte[] payload = body;
+            if (HttpMethod.POST.equals(request.getMethod())
+                    && request.getURI().getPath().endsWith("/chat/completions") && body.length > 0) {
+                var root = mapper.readTree(body);
+                if (root instanceof ObjectNode object && !object.has("thinking")) {
+                    object.putObject("thinking").put("type", "disabled");
+                    payload = mapper.writeValueAsBytes(object);
+                    request.getHeaders().setContentLength(payload.length);
+                }
+            }
+            // Transport errors must propagate. Never submit the same request twice here.
+            return execution.execute(request, payload);
+        };
     }
 
     @Bean

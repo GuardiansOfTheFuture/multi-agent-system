@@ -52,4 +52,4 @@ jobs:
       - name: 离线重放与条件更新
         run: python3 backend/checks/check.py
       - name: 模拟写作流程（不连接模型服务）
-        run: mvn -B -ntp -f backend/pom.xml -Dtest=TrackedWritingTest test
+        run: mvn -B -ntp -f backend/pom.xml -Dtest=TrackedWritingTest,ChatRequestTest test
